@@ -1,7 +1,7 @@
 import { createTokenManager, type TokenManager } from "./auth.js";
 import { verifyCallback, type CallbackInput, type PaymentCallbackEvent, type RefundCallbackEvent, type VerifiedCallback } from "./callbacks.js";
-import { resolveConfig, type PivotClientOptions, type PivotEnvironment, type ResolvedConfig } from "./config.js";
-import { PivotAmbiguousOutcomeError, PivotApiError, PivotConfigError, PivotConflictError, PivotEnvironmentError, PivotError } from "./errors.js";
+import { resolveConfig, safeLog, type PivotClientOptions, type PivotEnvironment, type ResolvedConfig } from "./config.js";
+import { PivotAmbiguousOutcomeError, PivotApiError, PivotConfigError, PivotConflictError, PivotEnvironmentError, PivotError, PivotResponseError, PivotStateError } from "./errors.js";
 import { deriveIdempotencyKey } from "./idempotency.js";
 import { fromMinorUnits, moneyEquals, toMinorUnits, type Money } from "./money.js";
 import {
@@ -156,11 +156,31 @@ export interface ReconcileRefundsInput<R extends RefundRecord = RefundRecord> ex
   refunds: Iterable<R> | AsyncIterable<R>;
 }
 
-const UNCONFIRMED_STATUSES = new Set(["REQUIRE_PAYMENT_METHOD", "REQUIRE_CONFIRMATION"]);
+/** A confirm took effect: the session moved on to collecting the payment. */
+const CONFIRMED_STATUSES = new Set(["REQUIRE_ACTION", "PROCESSING", "PAID"]);
+/** Closed without payment: no change can happen any more. */
+const CLOSED_STATUSES = new Set(["CANCELLED", "EXPIRED", "INACTIVE"]);
+/** Final statuses, whose charge details decide whether money arrived. */
+const FINAL_STATUSES = new Set(["PAID", ...CLOSED_STATUSES]);
+
+/**
+ * The one item with this reference, or null. Refuses to answer "none" from a
+ * list that was not narrowed to the reference (the match could be on another page).
+ */
+function exactlyOne<T extends { clientReferenceId: string }>(items: T[], ref: string, pagination: Pagination, what: string): T | null {
+  const matches = items.filter((item) => item.clientReferenceId === ref);
+  if (matches.length > 1) throw new PivotConflictError(`Pivot has ${matches.length} ${what} for clientReferenceId ${ref}`);
+  if (matches.length === 0 && pagination.totalItems > items.length) {
+    throw new PivotResponseError(`Pivot returned ${items.length} of ${pagination.totalItems} ${what} without one for clientReferenceId ${ref}; cannot tell whether one exists`, 200);
+  }
+  return matches[0] ?? null;
+}
 
 /** Errors after which a lookup can tell whether the operation took effect. */
 export function worthLookingUp(error: unknown): boolean {
   if (!(error instanceof PivotError)) return false;
+  // A conflict is a definite finding about what Pivot holds: surface it, never paper over it with a lookup.
+  if (error instanceof PivotConflictError) return false;
   if (error.mayHaveSucceeded) return true;
   return error instanceof PivotApiError && error.status === 409;
 }
@@ -184,11 +204,7 @@ export class PivotClient {
   }
 
   private log(level: "info" | "warn", message: string, fields: Record<string, unknown>): void {
-    try {
-      this.config.logger?.log(level, message, fields);
-    } catch {
-      // Never let logging break a payment flow.
-    }
+    safeLog(this.config.logger, level, message, fields);
   }
 
   // ---------------------------------------------------------------- payments
@@ -234,6 +250,8 @@ export class PivotClient {
       try {
         existing = await this.findPaymentByClientReferenceId(ref, options);
       } catch (lookupError) {
+        // Two sessions for one reference is a definite fact, not an unknown.
+        if (lookupError instanceof PivotConflictError) throw lookupError;
         throw new PivotAmbiguousOutcomeError("payments.create", ref, error, lookupError);
       }
       if (!existing) throw error;
@@ -267,10 +285,8 @@ export class PivotClient {
       auth: "token",
       signal: options.signal,
     });
-    // Filter again here: never trust that the server applied the filter.
-    const matches = parsePaymentSessionList(response.data).filter((s) => s.clientReferenceId === ref);
-    if (matches.length > 1) throw new PivotConflictError(`Pivot has ${matches.length} payment sessions for clientReferenceId ${ref}`);
-    return matches[0] ?? null;
+    const items = parsePaymentSessionList(response.data);
+    return exactlyOne(items, ref, parsePagination(response.pagination, items.length), "payment sessions");
   }
 
   async listPayments(input?: ListInput, options: CallOptions = {}): Promise<Page<PaymentSession>> {
@@ -282,8 +298,18 @@ export class PivotClient {
 
   /** Fetches the session and maps it to a PaymentOutcome. */
   async getPaymentState(paymentSessionId: string, options: CallOptions = {}): Promise<PaymentState & { session: PaymentSession }> {
-    const session = await this.getPayment(paymentSessionId, options);
+    const session = await this.withCharges(await this.getPayment(paymentSessionId, options), options);
     return { ...paymentState(session), session };
+  }
+
+  /**
+   * Adds charge details to a final session that came without them, so the
+   * money actually collected is always known before anything is decided.
+   */
+  private async withCharges(session: PaymentSession, options: CallOptions): Promise<PaymentSession> {
+    if (!FINAL_STATUSES.has(session.status) || session.chargeDetails.length > 0) return session;
+    const charges = await this.findChargesByClientReferenceId(session.clientReferenceId, options);
+    return { ...session, chargeDetails: charges.filter((c) => c.paymentSessionId === session.id) };
   }
 
   /** Confirms a session created with autoConfirm: false. Retry-safe. */
@@ -296,15 +322,22 @@ export class PivotClient {
         method: "POST",
         path: `/v2/payments/${encodeURIComponent(id)}/confirm`,
         body: built.body,
-        idempotencyKey: built.idempotencyKey ?? deriveIdempotencyKey("payments.confirm", id),
+        // Keyed on the body too: confirming again with another payment method after
+        // a definite failure must not replay the earlier answer.
+        idempotencyKey: built.idempotencyKey ?? deriveIdempotencyKey("payments.confirm", `${id}:${JSON.stringify(built.body)}`),
         auth: "token",
         signal: options.signal,
       });
       return parsePaymentSession(response.data, true);
     } catch (error) {
-      return this.recoverSessionState("payments.confirm", id, error, options, (s) => {
-        return !UNCONFIRMED_STATUSES.has(s.status) && s.paymentMethod?.type === input.paymentMethod.type;
-      });
+      return this.recoverSessionState(
+        "payments.confirm",
+        id,
+        error,
+        options,
+        (s) => CONFIRMED_STATUSES.has(s.status) && s.paymentMethod?.type === input.paymentMethod.type,
+        (s) => CLOSED_STATUSES.has(s.status) || (s.status === "PAID" && s.paymentMethod?.type !== input.paymentMethod.type),
+      );
     }
   }
 
@@ -328,7 +361,15 @@ export class PivotClient {
       });
       return parsePaymentSession(response.data, true);
     } catch (error) {
-      return this.recoverSessionState("payments.cancel", id, error, options, (s) => s.status === "CANCELLED");
+      return this.recoverSessionState(
+        "payments.cancel",
+        id,
+        error,
+        options,
+        (s) => s.status === "CANCELLED",
+        // A paid or expired session can never be cancelled, even by a request still in flight.
+        (s) => s.status === "PAID" || CLOSED_STATUSES.has(s.status),
+      );
     }
   }
 
@@ -342,6 +383,7 @@ export class PivotClient {
     error: unknown,
     options: CallOptions,
     done: (session: PaymentSession) => boolean,
+    impossible: (session: PaymentSession) => boolean,
   ): Promise<PaymentSession> {
     const stateError = error instanceof PivotApiError && (error.status === 400 || error.status === 409 || error.status === 422);
     if (!worthLookingUp(error) && !stateError) throw error;
@@ -352,7 +394,12 @@ export class PivotClient {
       if ((error as PivotError).mayHaveSucceeded) throw new PivotAmbiguousOutcomeError(operation, id, error, lookupError);
       throw error;
     }
-    if (!done(session)) throw error;
+    if (!done(session)) {
+      if (impossible(session)) {
+        throw new PivotStateError(`${operation}: session ${id} is ${session.status}; the change did not and cannot happen`, session, { cause: error });
+      }
+      throw error;
+    }
     this.log("warn", "pivot state change recovered by lookup", { operation, sessionId: id, status: session.status });
     return session;
   }
@@ -384,11 +431,17 @@ export class PivotClient {
       operation: "charges.findByClientReferenceId",
       method: "GET",
       path: "/v2/charges",
-      query: { clientReferenceId: ref },
+      query: { clientReferenceId: ref, perPage: 100 },
       auth: "token",
       signal: options.signal,
     });
-    return parseChargeList(response.data).filter((c) => c.paymentSessionClientReferenceId === ref);
+    const items = parseChargeList(response.data);
+    const pagination = parsePagination(response.pagination, items.length);
+    // A charge left on a later page could be the payment: refuse to answer from a partial list.
+    if (pagination.totalItems > items.length) {
+      throw new PivotResponseError(`Pivot returned ${items.length} of ${pagination.totalItems} charges for clientReferenceId ${ref}`, 200);
+    }
+    return items.filter((c) => c.paymentSessionClientReferenceId === ref);
   }
 
   /**
@@ -418,8 +471,10 @@ export class PivotClient {
     assertPaymentOutcome(input.current, "current");
     const currency = input.currency ?? "IDR";
     const expected: Money = { value: fromMinorUnits(toMinorUnits(input.amount, currency), currency), currency };
-    const session =
-      input.paymentSessionId === undefined ? await this.findPaymentByClientReferenceId(ref, options) : await this.getPayment(input.paymentSessionId, options);
+    // A list entry may lack charge details, so always plan from the full session.
+    const found = input.paymentSessionId === undefined ? await this.findPaymentByClientReferenceId(ref, options) : null;
+    const id = input.paymentSessionId ?? found?.id;
+    const session = id === undefined ? null : await this.withCharges(await this.getPayment(id, options), options);
     return session === null
       ? { session: null, plan: null }
       : { session, plan: planPaymentSync(input.current, session, { clientReferenceId: ref, amount: expected }) };
@@ -519,8 +574,10 @@ export class PivotClient {
         if (!refund.amount || !moneyEquals(refund.amount, wanted)) {
           throw new PivotConflictError(`Refund ${refund.id} for ${ref} is not for ${wanted.currency} ${wanted.value}`);
         }
-      } else if (refund.isFullAmount === false) {
-        throw new PivotConflictError(`Refund ${refund.id} for ${ref} is a partial refund, a full refund was requested`);
+      } else {
+        // A full refund must say so, or refund exactly what was captured.
+        const full = refund.isFullAmount === true || (refund.isFullAmount == null && refund.amount != null && refund.capturedAmount != null && moneyEquals(refund.amount, refund.capturedAmount));
+        if (!full) throw new PivotConflictError(`Refund ${refund.id} for ${ref} is not a full refund, a full refund was requested`);
       }
       return refund;
     };
@@ -541,6 +598,7 @@ export class PivotClient {
       try {
         existing = await this.findRefundByClientReferenceId(ref, options);
       } catch (lookupError) {
+        if (lookupError instanceof PivotConflictError) throw lookupError;
         throw new PivotAmbiguousOutcomeError("refunds.create", ref, error, lookupError);
       }
       if (!existing) throw error;
@@ -574,9 +632,8 @@ export class PivotClient {
       auth: "token",
       signal: options.signal,
     });
-    const matches = parseRefundList(response.data).filter((r) => r.clientReferenceId === ref);
-    if (matches.length > 1) throw new PivotConflictError(`Pivot has ${matches.length} refunds for clientReferenceId ${ref}`);
-    return matches[0] ?? null;
+    const items = parseRefundList(response.data);
+    return exactlyOne(items, ref, parsePagination(response.pagination, items.length), "refunds");
   }
 
   async listRefunds(input?: ListInput, options: CallOptions = {}): Promise<Page<Refund>> {
@@ -606,7 +663,7 @@ export class PivotClient {
   async handleCallback(input: CallbackInput, options: CallOptions = {}): Promise<ConfirmedCallback> {
     const callback = this.verifyCallback(input);
     if (callback.kind === "payment") {
-      const session = await this.getPayment(callback.session.id, options);
+      const session = await this.withCharges(await this.getPayment(callback.session.id, options), options);
       if (session.clientReferenceId !== callback.session.clientReferenceId) {
         throw new PivotConflictError(`Callback session ${callback.session.id} does not match the session Pivot returned`);
       }

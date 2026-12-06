@@ -13,7 +13,19 @@ export interface Money {
 }
 
 /** Decimals Pivot accepts per currency. IDR is charged in whole Rupiah. Others default to 2. */
-const CURRENCY_DECIMALS: Readonly<Record<string, number>> = Object.freeze({ IDR: 0 });
+/**
+ * Minor-unit digits per ISO 4217 where they differ from 2. IDR is 0 here, as
+ * Pivot requires whole Rupiah. Getting this wrong would scale amounts by 10x
+ * or 100x, so the known exceptions are listed explicitly.
+ */
+const CURRENCY_DECIMALS: Readonly<Record<string, number>> = Object.freeze({
+  IDR: 0,
+  BIF: 0, CLP: 0, DJF: 0, GNF: 0, ISK: 0, JPY: 0, KMF: 0, KRW: 0, PYG: 0, RWF: 0, UGX: 0, UYI: 0, VND: 0, VUV: 0, XAF: 0, XOF: 0, XPF: 0,
+  BHD: 3, IQD: 3, JOD: 3, KWD: 3, LYD: 3, OMR: 3, TND: 3,
+  CLF: 4, UYW: 4,
+});
+/** Longest amount string read; anything longer is refused before parsing. */
+const MAX_AMOUNT_TEXT = 40;
 const DEFAULT_DECIMALS = 2;
 /**
  * At most 15 significant digits in minor units. Pivot allows 18 characters, but a
@@ -31,7 +43,7 @@ export function isCurrencyCode(value: unknown): value is string {
 
 export function currencyDecimals(currency: string): number {
   assertCurrency(currency);
-  return CURRENCY_DECIMALS[currency] ?? DEFAULT_DECIMALS;
+  return Object.hasOwn(CURRENCY_DECIMALS, currency) ? (CURRENCY_DECIMALS[currency] as number) : DEFAULT_DECIMALS;
 }
 
 function assertCurrency(currency: unknown): asserts currency is string {
@@ -45,7 +57,8 @@ function assertCurrency(currency: unknown): asserts currency is string {
 /** Describes any value for an error message without ever throwing (bigint, cycles, symbols). */
 export function describeValue(value: unknown): string {
   if (typeof value === "bigint") return `${value}n`;
-  if (typeof value === "string") return JSON.stringify(value);
+  // Long strings are cut so a hostile value cannot bloat errors and logs.
+  if (typeof value === "string") return value.length > 64 ? `${JSON.stringify(value.slice(0, 64))}… (${value.length} chars)` : JSON.stringify(value);
   if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) return String(value);
   return Object.prototype.toString.call(value);
 }
@@ -74,6 +87,7 @@ export function toMinorUnits(value: number | string, currency: string): bigint {
   assertCurrency(currency);
   if (typeof value !== "number" && typeof value !== "string") throw invalidAmount(value, "must be a number or decimal string");
   const text = decimalString(value);
+  if (text.length > MAX_AMOUNT_TEXT) throw invalidAmount(value, "is too long");
   const match = DECIMAL_RE.exec(text);
   if (!match) throw invalidAmount(value, "must be a plain non-negative decimal");
   const whole = match[1] as string;

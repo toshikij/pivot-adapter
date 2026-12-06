@@ -39,7 +39,12 @@ export interface PaymentState {
   isFinal: boolean;
   /** False when Pivot sent a status this library does not know; it is then treated as pending. */
   knownStatus: boolean;
-  /** Sum of captured amounts of successful charges, or null when nothing was collected. */
+  /**
+   * Sum of captured amounts of successful charges, or null when nothing was
+   * collected (or the charges are in mixed currencies; see checkPaymentMatches).
+   * A PAID session without a successful charge has null here: "paid" alone is
+   * never taken as proof that money arrived.
+   */
   paidAmount: Money | null;
 }
 
@@ -54,13 +59,23 @@ export function collectedAmount(session: PaymentSession): Money | null {
   return sumMoney(successful);
 }
 
-/** Maps a payment session to a PaymentOutcome. Unknown statuses are "pending", never "paid". */
+function successfulCharges(session: PaymentSession) {
+  return session.chargeDetails.filter((c) => c.status === "SUCCESS");
+}
+
+/** collectedAmount that never throws: null when the charges cannot be summed (mixed currencies). */
+function safeCollected(session: PaymentSession): Money | null {
+  const charges = successfulCharges(session).map(chargeCollected);
+  if (charges.some((m) => m.currency !== session.amount.currency)) return null;
+  return sumMoney(charges);
+}
+
+/** Maps a payment session to a PaymentOutcome. Unknown statuses are "pending", never "paid". Never throws. */
 export function paymentState(session: PaymentSession): PaymentState {
-  const collected = collectedAmount(session);
+  const collected = safeCollected(session);
   switch (session.status) {
     case "PAID":
-      // A PAID session without charge details (some list endpoints) collected its amount.
-      return { outcome: "paid", isFinal: true, knownStatus: true, paidAmount: collected ?? session.amount };
+      return { outcome: "paid", isFinal: true, knownStatus: true, paidAmount: collected };
     case "EXPIRED":
     case "INACTIVE":
       return { outcome: "expired", isFinal: true, knownStatus: true, paidAmount: collected };
@@ -158,19 +173,36 @@ export interface ExpectedPayment {
   amount: Money;
 }
 
-export type PaymentMismatch = "reference_mismatch" | "currency_mismatch" | "amount_mismatch" | "underpaid" | "overpaid";
+export type PaymentMismatch =
+  /** The session belongs to another clientReferenceId. */
+  | "reference_mismatch"
+  /** The session, or one of its successful charges, is in another currency. */
+  | "currency_mismatch"
+  /** The session is for a different amount than expected. */
+  | "amount_mismatch"
+  /** Paid, but the successful charges collected less than expected. */
+  | "underpaid"
+  /** Paid, but the successful charges collected more than expected. */
+  | "overpaid"
+  /** Pivot says PAID but shows no successful charge: no proof that money arrived. */
+  | "no_collected_amount"
+  /** Expired, cancelled or failed, yet a charge succeeded: money arrived on a closed session. */
+  | "collected_but_not_paid";
 
 /** Checks that the session is the one we created, for the amount we expect. */
 export function checkPaymentMatches(session: PaymentSession, expected: ExpectedPayment): PaymentMismatch | null {
   if (session.clientReferenceId !== expected.clientReferenceId) return "reference_mismatch";
   if (session.amount.currency !== expected.amount.currency) return "currency_mismatch";
   if (compareMoney(session.amount, expected.amount) !== 0) return "amount_mismatch";
+  if (successfulCharges(session).some((c) => chargeCollected(c).currency !== expected.amount.currency)) return "currency_mismatch";
   const state = paymentState(session);
-  if (state.outcome === "paid" && state.paidAmount) {
-    if (state.paidAmount.currency !== expected.amount.currency) return "currency_mismatch";
+  if (state.outcome === "paid") {
+    if (state.paidAmount === null) return "no_collected_amount";
     const cmp = compareMoney(state.paidAmount, expected.amount);
     if (cmp < 0) return "underpaid";
     if (cmp > 0) return "overpaid";
+  } else if (state.isFinal && state.paidAmount !== null && state.paidAmount.value > 0) {
+    return "collected_but_not_paid";
   }
   return null;
 }

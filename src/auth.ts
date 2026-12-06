@@ -15,7 +15,8 @@ export interface AccessToken {
 export function parseAccessToken(data: unknown): AccessToken {
   if (typeof data !== "object" || data === null) throw new PivotResponseError("access token response has no data", 200);
   const { accessToken, expiresIn, tokenType } = data as Record<string, unknown>;
-  if (typeof accessToken !== "string" || accessToken.trim() === "" || /\s/.test(accessToken)) {
+  // A bearer token goes into a header: visible ASCII only.
+  if (typeof accessToken !== "string" || !/^[\x21-\x7E]+$/.test(accessToken)) {
     throw new PivotResponseError("access token response has no usable accessToken", 200);
   }
   if (tokenType !== undefined && tokenType !== null && (typeof tokenType !== "string" || tokenType.toLowerCase() !== "bearer")) {

@@ -108,7 +108,31 @@ export class PivotAuthError extends PivotError {}
  * A resource Pivot returned does not match what we asked for (for example a
  * clientReferenceId that is already used for a different amount). Never act on it.
  */
-export class PivotConflictError extends PivotError {}
+/**
+ * Pivot holds a resource for this reference that does not match what you asked
+ * for (another amount, target or reference), or returned something other than
+ * what was asked for. A resource exists, so `mayHaveSucceeded` is true: never
+ * "fix" this by retrying with a new reference. A human has to look.
+ */
+export class PivotConflictError extends PivotError {
+  constructor(message: string, options: { cause?: unknown } = {}) {
+    super(message, { ...options, mayHaveSucceeded: true });
+  }
+}
+
+/**
+ * The session is in a state where the requested change can no longer happen
+ * (e.g. cancelling a session the customer already paid). Definite: nothing
+ * changed, and `session` is the current state from Pivot.
+ */
+export class PivotStateError extends PivotError {
+  readonly session: unknown;
+
+  constructor(message: string, session: unknown, options: { cause?: unknown } = {}) {
+    super(message, { ...options, mayHaveSucceeded: false });
+    this.session = session;
+  }
+}
 
 /**
  * The call may or may not have taken effect, and looking it up also failed.

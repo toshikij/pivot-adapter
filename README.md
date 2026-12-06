@@ -17,10 +17,10 @@ Contents: [Install](#install) · [Environments](#environments) · [What your app
 Install straight from GitHub. npm builds the package at install time through the `prepare` script.
 
 ```bash
-npm install git+ssh://git@github.com/toshikij/pivot-adapter.git#v0.1.0
+npm install git+ssh://git@github.com/toshikij/pivot-adapter.git#v0.1.1
 ```
 
-Pin a tag or commit (`#v0.1.0`, `#<sha>`) so that a later push cannot change your payment code under you.
+Pin a tag or commit (`#v0.1.1`, `#<sha>`) so that a later push cannot change your payment code under you.
 
 Requirements:
 
@@ -55,8 +55,8 @@ All options:
 | Option | Default | |
 | --- | --- | --- |
 | `environment` | required | `"sandbox"` or `"production"` |
-| `merchantId`, `merchantSecret` | required | |
-| `callbackApiKey` | none | Required to verify callbacks |
+| `merchantId`, `merchantSecret` | required | Visible ASCII only (no spaces, no line breaks): a pasted value with a trailing newline is refused instead of failing every call |
+| `callbackApiKey` | none | Required to verify callbacks. Visible ASCII only, like the credentials |
 | `baseUrl` | per environment | Must be `https` (plain `http` only on localhost); no query, fragment or credentials |
 | `timeoutMs` | `30000` | Per attempt, including reading the body |
 | `retry` | `{ maxRetries: 3, baseDelayMs: 300, maxDelayMs: 5000 }` | Exponential backoff with jitter; honours `Retry-After` |
@@ -85,7 +85,14 @@ Checklist:
 3. **Expose the webhook endpoint** ([Callbacks](#callbacks-webhooks)). It is the fast path.
 4. **Schedule the reconciliation job** ([Reconciliation job](#reconciliation-job)): about ten lines around `reconcilePayments` and `reconcileRefunds`. It is the safety net, and it is **not optional**: it is the only thing that catches a webhook that never arrived.
 
-Also alert a human whenever a plan has `needsAttention` (late payment, amount mismatch, a paid order Pivot no longer reports as paid, or a status this library does not know).
+Also alert a human whenever a plan has `needsAttention`. That covers:
+
+- a late payment;
+- an amount or currency mismatch;
+- a session Pivot reports as `PAID` without a successful charge;
+- money collected on a session that ended unpaid (expired, cancelled);
+- a paid order Pivot no longer reports as paid;
+- a status this library does not know.
 
 ## Quick start
 
@@ -114,8 +121,10 @@ Everything is validated **before** anything is sent, and a call that fails valid
 - IDR amounts are whole numbers.
 - The product total cannot exceed the amount.
 - `customer` and `customerId` cannot both be given.
-- `expiryAt` is in the future.
+- `expiryAt` is in the future, in whole seconds (Pivot drops fractions, so an expiry less than a second away would arrive already expired).
 - URLs are `http(s)`.
+- A shipping fee is in the payment currency and is a valid amount.
+- Raw card data is refused anywhere in `paymentMethod.card` or `paymentMethodOptions`, by key name (`number`, `cvv`, `exp_month` and other spellings) and by value (any 13-19 digit string that passes the Luhn check).
 
 `createPayment` is safe to call again with the same `clientReferenceId` after **any** failure:
 
@@ -157,6 +166,21 @@ The table guarantees three things:
 - the amount;
 - the collected amount (no underpayment or overpayment).
 
+The collected amount is the sum of the **successful charges** in the session's currency. Pivot's `PAID` status alone is never taken as proof that money arrived. A `PAID` session without a successful charge gets `mismatch: "no_collected_amount"`, and `shouldFulfil` stays false.
+
+`plan.mismatch` is one of:
+
+| Mismatch | Meaning |
+| --- | --- |
+| `reference_mismatch` | The session belongs to another `clientReferenceId` |
+| `currency_mismatch` | The session, or one of its successful charges, is in another currency |
+| `amount_mismatch` | The session is for a different amount than you stored |
+| `underpaid` / `overpaid` | Paid, but the successful charges add up to less / more |
+| `no_collected_amount` | `PAID`, but no successful charge |
+| `collected_but_not_paid` | The session ended unpaid, yet a charge collected money: refund it or settle it by hand |
+
+A **late payment** (an order you closed, then paid) gets both `shouldFulfil` and `needsAttention`. Your `apply` stores `paid` and fulfils, and the alert lets a human decide whether to keep the order or refund it.
+
 Apply the plan with a **compare-and-set** on the state you read, so two processes cannot both apply it. Write it once, as three small functions; the webhook and the reconciliation job both use them:
 
 ```ts
@@ -168,6 +192,7 @@ const toRecord = (order: Order) => ({
   paymentSessionId: order.pivotSessionId ?? undefined, // optional; otherwise found by clientReferenceId
   current: order.paymentStatus,                        // "pending" | "paid" | "expired" | "cancelled" | "failed"
   amount: order.amount,                                // what you expect to be paid
+  currency: order.currency,                            // default "IDR"; always pass it if you store it
   order,
 });
 
@@ -247,7 +272,8 @@ The loop itself ships with the library. Your app supplies the rows, the hooks fr
 // Run every 5 minutes (cron, BullMQ, Cloud Scheduler, a setInterval in a worker...).
 async function reconcile() {
   const payments = await db.orders.where({
-    paymentStatus: "pending",
+    // Closed rows too: money can still arrive after you marked a row expired, cancelled or failed.
+    paymentStatus: ["pending", "expired", "cancelled", "failed"],
     createdAfter: hoursAgo(48),             // longer than the longest expiryAt you use, plus a margin
   });
   const report = await pivot.reconcilePayments({
@@ -262,7 +288,8 @@ async function reconcile() {
     log.warn("pivot reconciliation incomplete; the next run retries", report);
   }
 
-  const refunds = await db.refunds.where({ status: "pending", createdAfter: daysAgo(14) });
+  // Failed and cancelled refunds too: Pivot can still report one as succeeded.
+  const refunds = await db.refunds.where({ status: ["pending", "failed", "cancelled"], createdAfter: daysAgo(14) });
   await pivot.reconcileRefunds({ refunds: refunds.map(toRefundRecord), apply: applyRefund, onAttention: alertRefund });
 }
 ```
@@ -284,13 +311,16 @@ It validates its input, then **never throws**. Everything ends up in the report:
 | `unchanged` | Pivot's state needed no change |
 | `notFound` | Pivot has nothing for the reference |
 | `needsAttention` | Plans that needed a human (also counted above) |
-| `failed` | `{ clientReferenceId, stage, error }` per failure. `stage` is `sync` (network, invalid record), `apply`, `attention` or `not_found`. One record failing never stops the others. |
-| `stopped` | `completed`, `aborted` (your `signal`), `time_budget`, or `source_error` (your iterable threw; see `sourceError`). Records already taken are always finished. |
+| `failed` | `{ clientReferenceId, stage, error }` per failure. `stage` is `sync` (network, invalid record), `apply`, `attention`, `not_found`, or `abandoned` (see `stopped`). One record failing never stops the others. |
+| `stopped` | `completed`, `aborted` (your `signal`), `time_budget`, or `source_error` (your iterable threw; see `sourceError`). On a stop no new record is taken. Records already running get about one second to finish; any still running then (a hook that hangs, say) are reported with stage `abandoned`, and the run returns. |
+
+The report is final once returned: an abandoned record that finishes later does not change it. It may still call `apply`, which is why `apply` must be the compare-and-set.
 
 Rules for the job:
 
 - **Use the same `apply` as the webhook.** The webhook and the job can then run at the same time, and two job instances can overlap, without fulfilling anything twice. A lock that keeps one instance running is still worth having, but only to save API calls; correctness does not depend on it.
-- **Pick the window from your expiry.** A session can only become `paid` before it expires, plus late payments. Scan `pending` rows for longer than your longest `expiryAt`, then alert on any row still `pending` well after its expiry: Pivot should have expired it.
+- **Pick the window from your expiry.** A session can only become `paid` before it expires, plus late payments. Scan rows for longer than your longest `expiryAt`, then alert on any row still `pending` well after its expiry: Pivot should have expired it.
+- **Include recently closed rows.** Scanning only `pending` rows misses a payment that lands after your row was marked `expired`, `cancelled` or `failed` (by a callback, or by your own `onNotFound`). Rows whose state already matches Pivot cost one lookup and count as `unchanged`.
 - **Handle "never created" in `onNotFound`.** Pivot has no session for that reference: the create call never reached it. Once the row is older than your expiry, mark it `expired` with the same compare-and-set. If a session for that reference does turn up later and is paid, the transition table records it as `late_payment` and flags it, so no money is lost.
 - **Reconcile refunds too**, with `reconcileRefunds` and the refund hooks from [Refunds](#refunds).
 - **Watch the report.** Alert when `failed` keeps growing across runs, or when runs keep stopping on `time_budget` (the backlog is outgrowing the schedule).
@@ -343,8 +373,10 @@ async function syncRefund(refundRowId: string) {
 
 Every error extends `PivotError` and carries **`mayHaveSucceeded`**:
 
-- `false`: Pivot certainly did **not** perform the operation. You may change the input and try again.
+- `false`: Pivot certainly did **not** perform the operation. You may fix the input and try again.
 - `true`: it might have. **Retry with the same `clientReferenceId`**, or let reconciliation find out. Never retry with a new reference.
+
+Keep the same `clientReferenceId` either way. Pivot remembers the answer to each `X-REQUEST-ID` (derived from the reference) for 24 hours, including a refusal. If you retry after a definite 4xx, for example a refund refused because the payment was not settled yet, pass a fresh `idempotencyKey` with the same reference. The reference still prevents a second refund.
 
 Once any attempt of a call may have succeeded, the error the call finally throws says `true`, whatever happened on later attempts.
 
@@ -353,14 +385,15 @@ Once any attempt of a call may have succeeded, the error the call finally throws
 | `PivotValidationError` | Input rejected locally; `.issues` lists the fields | false |
 | `PivotConfigError` | Bad client options | false |
 | `PivotEnvironmentError` | e.g. `simulatePayment` in production | false |
-| `PivotApiError` | Pivot answered with an error: `.status`, `.code`, `.details`, `.traceId`, `.requestId` | true for 408/5xx, or a 2xx carrying an error code, on a POST |
+| `PivotApiError` | Pivot answered with an error: `.status`, `.code`, `.details`, `.traceId`, `.requestId` | On a POST, false only for a definite refusal: a 4xx other than 408, 429 and 499. True for those, for 5xx, for unexpected statuses, and for a 2xx carrying an error code. |
 | `PivotAuthError` | No access token could be obtained (e.g. wrong merchant credentials) | false |
 | `PivotNetworkError` | Connection failed or dropped | false if it failed before connecting (DNS, refused); true otherwise on a POST |
 | `PivotTimeoutError` | Attempt exceeded `timeoutMs` | true on a POST |
 | `PivotAbortError` | Your `signal` aborted the call | true if a POST was in flight |
 | `PivotResponseError` | 2xx with an unreadable body | true on a POST |
 | `PivotAmbiguousOutcomeError` | The call failed in a way that may have succeeded, **and** the lookup also failed | true. Retry later with the same reference. |
-| `PivotConflictError` | The reference belongs to a different amount, or Pivot returned a resource that does not match | false |
+| `PivotConflictError` | Pivot holds something that does not match: the reference belongs to a different amount or target, more than one resource has the reference, or Pivot returned a different resource than asked for | true. Something exists that you did not expect: a human must look; do not retry blindly. |
+| `PivotStateError` | `cancelPayment` or `confirmPayment` cannot happen: the session is already paid, expired or cancelled, or was paid by another method. `.session` is the session as Pivot holds it now. | false |
 | `PivotCallbackError` | Callback rejected; `.httpStatus` is the status to answer | n/a |
 
 What the client handles for you:
@@ -371,7 +404,9 @@ What the client handles for you:
   - Each POST keeps the same `X-REQUEST-ID` across retries, so Pivot deduplicates it.
   - Other 4xx responses are not retried.
 - **Expired token (401)**: the client refreshes the token once and repeats the request. This does not count against the retry budget.
-- **Lookup recovery**: after an ambiguous failure, `createPayment` and `createRefund` look the resource up by `clientReferenceId`, and `cancelPayment` and `confirmPayment` re-read the session.
+- **Lookup recovery**: after an ambiguous failure, `createPayment` and `createRefund` look the resource up by `clientReferenceId`, and `cancelPayment` and `confirmPayment` re-read the session. A lookup never answers from a partial list: if Pivot reports more items than it returned and none matches, it throws `PivotResponseError` instead of "not found".
+- **Missing charges**: a final session that Pivot returns without its charges has them fetched before its state is decided, so a payment is never judged on an empty charge list.
+- **Idempotency keys**: derived from the operation and reference, so retries are deduplicated. A confirm's key also covers its body, so confirming again with another method is a new request. Each partial capture needs its own `idempotencyKey`, because two captures of the same amount are two different captures.
 - **Timeouts**: one timer per attempt covers the whole response, including the body. It still fires if `fetch` ignores the abort signal.
 - **Redirects** are refused, so credentials never follow one.
 
@@ -429,7 +464,7 @@ await pivot.simulatePayment({ paymentSessionId: session.id, chargeStatus: "SUCCE
 | `reconcilePayments({ payments, apply, onAttention?, onNotFound?, concurrency?, timeBudgetMs?, signal? })` | `ReconcileReport` (never throws after validating its input) |
 | `confirmPayment(id, { paymentMethod, paymentMethodOptions })` | `PaymentSession` (API mode) |
 | `cancelPayment(id, reason)` | `PaymentSession` |
-| `capturePayment(id, { releaseRemainingAmount, amount? })` | `Capture` |
+| `capturePayment(id, { releaseRemainingAmount, amount?, idempotencyKey? })` | `Capture`. `idempotencyKey` is required with `amount`. |
 | `findChargesByClientReferenceId(ref)` | `Charge[]` |
 | `simulatePayment({ paymentSessionId, chargeStatus, amount? })` | `boolean` (sandbox only) |
 | `createRefund(input)` | `{ refund, recovered }` |
@@ -489,6 +524,8 @@ About the tests:
   - `Retry-After`;
   - garbled bodies;
   - aborts at each stage.
+- Chaos tests drive random fault sequences against `FakePivot` and check the invariants: at most one session or refund per reference, `mayHaveSucceeded` is never `false` for something that happened, the client converges once faults stop, and the compare-and-set fulfils at most once. Set `CHAOS_RUNS` to run more cases.
+- `test/review-*.test.ts` are regression tests from an independent review: each reproduces a bug that was found and fixed.
 - Coverage below 99% on lines, statements, functions or branches fails the build. CI runs the checks on Node 22 and 24 (the test tooling needs 22.12 or later), and checks that Node 20 can build and load the package.
 - The sandbox suite talks to the real Pivot sandbox, and is skipped when the credentials are not set.
 

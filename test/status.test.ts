@@ -66,8 +66,15 @@ describe("paymentState", () => {
     expect(paymentState(session({ status: "CANCELLED", cancellationReason, chargeDetails })).outcome).toBe(outcome);
   });
 
-  it("PAID without charge details counts the session amount as paid", () => {
-    expect(paymentState(session({ status: "PAID" })).paidAmount).toEqual({ value: 49000, currency: "IDR" });
+  it("PAID without a successful charge has no paid amount: PAID alone is not proof of money", () => {
+    expect(paymentState(session({ status: "PAID" })).paidAmount).toBeNull();
+    expect(paymentState(session({ status: "PAID", chargeDetails: [chargeData({ status: "FAILED" })] })).paidAmount).toBeNull();
+    expect(paymentState(session({ status: "PAID", chargeDetails: [chargeData({ status: "WAITING_FOR_CAPTURE" })] })).paidAmount).toBeNull();
+  });
+
+  it("never throws on charges in mixed currencies", () => {
+    const s = session({ status: "PAID", chargeDetails: [chargeData(), chargeData({ capturedAmount: { value: 1, currency: "USD" } })] });
+    expect(paymentState(s)).toMatchObject({ outcome: "paid", paidAmount: null });
   });
 
   it("paidAmount sums captured amounts of successful charges only", () => {
@@ -208,7 +215,14 @@ describe("checkPaymentMatches", () => {
     ["other currency", { amount: { value: 49000, currency: "USD" } }, expected, "currency_mismatch"],
     ["other amount", { amount: { value: 49001, currency: "IDR" } }, expected, "amount_mismatch"],
     ["paid in full", { status: "PAID", chargeDetails: [chargeData()] }, expected, null],
-    ["paid without charges", { status: "PAID" }, expected, null],
+    ["paid without charges", { status: "PAID" }, expected, "no_collected_amount"],
+    ["paid with only a failed charge", { status: "PAID", chargeDetails: [chargeData({ status: "FAILED" })] }, expected, "no_collected_amount"],
+    ["paid with charges in mixed currencies", { status: "PAID", chargeDetails: [chargeData(), chargeData({ capturedAmount: { value: 1, currency: "USD" } })] }, expected, "currency_mismatch"],
+    ["expired with a successful charge", { status: "EXPIRED", chargeDetails: [chargeData()] }, expected, "collected_but_not_paid"],
+    ["voided with a successful charge", { status: "CANCELLED", cancellationReason: "VOID_SESSION", chargeDetails: [chargeData()] }, expected, "collected_but_not_paid"],
+    ["inactive with a successful charge", { status: "INACTIVE", chargeDetails: [chargeData()] }, expected, "collected_but_not_paid"],
+    ["expired with a zero capture", { status: "EXPIRED", chargeDetails: [chargeData({ capturedAmount: { value: 0, currency: "IDR" } })] }, expected, null],
+    ["expired with only failed charges", { status: "EXPIRED", chargeDetails: [chargeData({ status: "FAILED" })] }, expected, null],
     ["underpaid", { status: "PAID", chargeDetails: [chargeData({ capturedAmount: { value: 48999, currency: "IDR" } })] }, expected, "underpaid"],
     ["overpaid", { status: "PAID", chargeDetails: [chargeData({ capturedAmount: { value: 49001, currency: "IDR" } })] }, expected, "overpaid"],
     ["paid in other currency", { status: "PAID", chargeDetails: [chargeData({ capturedAmount: { value: 49000, currency: "USD" } })] }, expected, "currency_mismatch"],
@@ -225,17 +239,34 @@ describe("planPaymentSync", () => {
   });
 
   it("does not fulfil twice (duplicate callback)", () => {
-    const plan = planPaymentSync("paid", session({ status: "PAID" }), expected);
+    const plan = planPaymentSync("paid", session({ status: "PAID", chargeDetails: [chargeData()] }), expected);
     expect(plan.decision.action).toBe("noop");
     expect(plan.shouldFulfil).toBe(false);
     expect(plan.needsAttention).toBe(false);
   });
 
   it("late payment fulfils and needs attention", () => {
-    const plan = planPaymentSync("expired", session({ status: "PAID" }), expected);
+    const plan = planPaymentSync("expired", session({ status: "PAID", chargeDetails: [chargeData()] }), expected);
     expect(plan.decision).toEqual({ action: "late_payment", next: "paid" });
     expect(plan.shouldFulfil).toBe(true);
     expect(plan.needsAttention).toBe(true);
+  });
+
+  it("never fulfils a PAID session that shows no successful charge", () => {
+    const plan = planPaymentSync("pending", session({ status: "PAID" }), expected);
+    expect(plan).toMatchObject({ decision: { action: "conflict", next: "pending" }, mismatch: "no_collected_amount", shouldFulfil: false, needsAttention: true });
+  });
+
+  it("alerts instead of closing a session that collected money", () => {
+    for (const status of ["EXPIRED", "INACTIVE", "CANCELLED"]) {
+      const plan = planPaymentSync("pending", session({ status, cancellationReason: "VOID_SESSION", chargeDetails: [chargeData()] }), expected);
+      expect(plan).toMatchObject({ decision: { action: "conflict", next: "pending" }, mismatch: "collected_but_not_paid", shouldFulfil: false, needsAttention: true });
+    }
+  });
+
+  it("plans a currency mismatch instead of throwing on mixed-currency charges", () => {
+    const s = session({ status: "PAID", chargeDetails: [chargeData(), chargeData({ capturedAmount: { value: 1, currency: "USD" } })] });
+    expect(planPaymentSync("pending", s, expected)).toMatchObject({ mismatch: "currency_mismatch", shouldFulfil: false, needsAttention: true });
   });
 
   it("paid then expired is a conflict, not a reversal", () => {

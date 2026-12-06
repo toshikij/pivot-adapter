@@ -26,7 +26,13 @@ export type ReconcileStage =
   /** Your `onAttention` threw. */
   | "attention"
   /** Your `onNotFound` threw. */
-  | "not_found";
+  | "not_found"
+  /**
+   * The run stopped (abort or time budget) while this record was still being
+   * processed and it did not finish within STOP_GRACE_MS. Its outcome is
+   * unknown; if `apply` completes later, your compare-and-set keeps it safe.
+   */
+  | "abandoned";
 
 export interface ReconcileFailure {
   /** The record's clientReferenceId, or "(invalid record)" when it has none. */
@@ -57,7 +63,11 @@ export interface ReconcileReport {
 export interface ReconcileControls {
   /** Records processed at the same time, 1-32. Default 4. */
   concurrency?: number | undefined;
-  /** Stop taking new records after this many ms, so a run fits its schedule. Default: no limit. */
+  /**
+   * Stop taking new records after this many ms, so a run fits its schedule.
+   * Records still running then get STOP_GRACE_MS (1 s) to finish, after which
+   * the run returns and reports them as "abandoned". Default: no limit.
+   */
   timeBudgetMs?: number | undefined;
   /** Stop taking new records; in-flight Pivot calls are aborted too. */
   signal?: AbortSignal | undefined;
@@ -122,11 +132,26 @@ export function validateReconcileInput(records: unknown, recordsField: string, h
 }
 
 function referenceOf(record: unknown): string {
-  if (typeof record === "object" && record !== null) {
-    const ref = (record as { clientReferenceId?: unknown }).clientReferenceId;
-    if (typeof ref === "string") return ref;
+  try {
+    if (typeof record === "object" && record !== null) {
+      const ref = (record as { clientReferenceId?: unknown }).clientReferenceId;
+      if (typeof ref === "string") return ref;
+    }
+  } catch {
+    // A throwing getter (a detached ORM entity, say): fall through.
   }
   return "(invalid record)";
+}
+
+/** How long records still running after a stop may take before they are reported as abandoned. */
+export const STOP_GRACE_MS = 1_000;
+
+function delay(ms: number): { done: Promise<void>; cancel: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const done = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  return { done, cancel: () => { clearTimeout(timer); } };
 }
 
 /** `sync` resolves to null when Pivot has nothing for the record's reference. */
@@ -140,20 +165,24 @@ export async function runReconciliation<R, D extends { plan: PlanLike }>(
   const report: ReconcileReport = { checked: 0, changed: 0, raced: 0, unchanged: 0, notFound: 0, needsAttention: 0, failed: [], stopped: "completed", sourceError: undefined };
   const { signal } = settings;
   const deadline = settings.timeBudgetMs === undefined ? undefined : now() + settings.timeBudgetMs;
-  const iterator: Iterator<R> | AsyncIterator<R> =
-    Symbol.asyncIterator in records ? (records as AsyncIterable<R>)[Symbol.asyncIterator]() : (records as Iterable<R>)[Symbol.iterator]();
-  const state: { exhausted: boolean; stop: Exclude<ReconcileStop, "completed"> | null } = { exhausted: false, stop: null };
+  const state: { exhausted: boolean; stop: Exclude<ReconcileStop, "completed"> | null; closed: boolean } = { exhausted: false, stop: null, closed: false };
+
+  let iterator: Iterator<R> | AsyncIterator<R>;
+  try {
+    iterator = Symbol.asyncIterator in records ? (records as AsyncIterable<R>)[Symbol.asyncIterator]() : (records as Iterable<R>)[Symbol.iterator]();
+  } catch (error) {
+    report.stopped = "source_error";
+    report.sourceError = error;
+    return report;
+  }
 
   // Pulls are serialised: iterators (database cursors especially) must not be
   // asked for two records at once.
   let previousPull: Promise<unknown> = Promise.resolve();
   const pull = (): Promise<{ record: R } | null> => {
     const result = previousPull.then(async (): Promise<{ record: R } | null> => {
+      // An abort sets state.stop through the listener below, registered before the first pull runs.
       if (state.exhausted || state.stop !== null) return null;
-      if (signal?.aborted) {
-        state.stop = "aborted";
-        return null;
-      }
       if (deadline !== undefined && now() >= deadline) {
         state.stop = "time_budget";
         return null;
@@ -164,11 +193,12 @@ export async function runReconciliation<R, D extends { plan: PlanLike }>(
           state.exhausted = true;
           return null;
         }
+        if (state.closed) return null;
         report.checked += 1;
         return { record: next.value };
       } catch (error) {
-        state.stop = "source_error";
-        report.sourceError = error;
+        state.stop ??= "source_error";
+        if (!state.closed) report.sourceError = error;
         return null;
       }
     });
@@ -176,8 +206,12 @@ export async function runReconciliation<R, D extends { plan: PlanLike }>(
     return result;
   };
 
+  // Once the report is returned, records that finish late must not change it.
   const fail = (record: R, stage: ReconcileStage, error: unknown) => {
-    report.failed.push({ clientReferenceId: referenceOf(record), stage, error });
+    if (!state.closed) report.failed.push({ clientReferenceId: referenceOf(record), stage, error });
+  };
+  const count = (key: "changed" | "raced" | "unchanged" | "notFound" | "needsAttention") => {
+    if (!state.closed) report[key] += 1;
   };
 
   const handle = async (record: R): Promise<void> => {
@@ -189,7 +223,7 @@ export async function runReconciliation<R, D extends { plan: PlanLike }>(
       return;
     }
     if (result === null) {
-      report.notFound += 1;
+      count("notFound");
       if (hooks.onNotFound) {
         try {
           await hooks.onNotFound(record);
@@ -200,15 +234,14 @@ export async function runReconciliation<R, D extends { plan: PlanLike }>(
       return;
     }
     const plan = result.plan;
-    if (plan.needsAttention) report.needsAttention += 1;
+    if (plan.needsAttention) count("needsAttention");
     if (plan.decision.next === (record as { current: string }).current) {
-      report.unchanged += 1;
+      count("unchanged");
     } else {
       try {
         const applied: unknown = await hooks.apply(record, result);
         if (typeof applied !== "boolean") throw new TypeError("apply must return true (row updated) or false (row changed meanwhile)");
-        if (applied) report.changed += 1;
-        else report.raced += 1;
+        count(applied ? "changed" : "raced");
       } catch (error) {
         fail(record, "apply", error);
       }
@@ -222,19 +255,62 @@ export async function runReconciliation<R, D extends { plan: PlanLike }>(
     }
   };
 
+  const running = new Set<{ record: R }>();
   const worker = async (): Promise<void> => {
-    for (let next = await pull(); next !== null; next = await pull()) await handle(next.record);
+    for (let next = await pull(); next !== null; next = await pull()) {
+      running.add(next);
+      try {
+        await handle(next.record);
+      } catch (error) {
+        // Defensive: handle() catches everything it awaits; a hostile record could still throw.
+        fail(next.record, "sync", error);
+      } finally {
+        running.delete(next);
+      }
+    }
   };
-  await Promise.all(Array.from({ length: settings.concurrency }, worker));
+  const all = Promise.all(Array.from({ length: settings.concurrency }, worker)).then(() => true);
+
+  // An abort or the time budget ends the run even if a hook never settles.
+  let requestStop!: (value: false) => void;
+  const stopRequested = new Promise<false>((resolve) => {
+    requestStop = resolve;
+  });
+  const stop = (reason: "aborted" | "time_budget") => {
+    state.stop ??= reason;
+    requestStop(false);
+  };
+  const onAbort = () => {
+    stop("aborted");
+  };
+  const stopTimer = deadline === undefined ? undefined : setTimeout(() => { stop("time_budget"); }, Math.max(0, deadline - now()));
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  let finished = await Promise.race([all, stopRequested]);
+  clearTimeout(stopTimer);
+  signal?.removeEventListener("abort", onAbort);
+  if (!finished) {
+    // Records already started get a short grace to finish (aborted Pivot calls end at once).
+    const grace = delay(STOP_GRACE_MS);
+    finished = await Promise.race([all, grace.done.then(() => false)]);
+    grace.cancel();
+  }
+  if (!finished) {
+    for (const entry of running) {
+      fail(entry.record, "abandoned", new Error("still running when the run stopped; its outcome is unknown (your compare-and-set keeps a late finish safe)"));
+    }
+  }
+  state.closed = true;
 
   if (state.stop !== null) {
     report.stopped = state.stop;
-    // Let the source release what it holds (a database cursor, a connection).
-    try {
-      await iterator.return?.();
-    } catch {
-      // Nothing useful to do; the run is over either way.
-    }
+    // Let the source release what it holds (a database cursor, a connection), without waiting on it forever.
+    const closing = Promise.resolve()
+      .then(() => iterator.return?.())
+      .catch(() => undefined);
+    const wait = delay(STOP_GRACE_MS);
+    await Promise.race([closing, wait.done]);
+    wait.cancel();
   }
   return report;
 }

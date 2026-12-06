@@ -10,6 +10,8 @@ import {
   PivotEnvironmentError,
   PivotNetworkError,
   PivotResponseError,
+  PivotStateError,
+  PivotError,
   PivotTimeoutError,
   PivotValidationError,
 } from "../src/errors.js";
@@ -326,12 +328,33 @@ describe("cancelPayment", () => {
     expect((await client.cancelPayment(session.id, "VOID_SESSION")).status).toBe("CANCELLED");
   });
 
-  it("cancelling a paid session fails loudly: the money came in", async () => {
+  it("cancelling a paid session fails definitively, with the paid session", async () => {
     const { client, fake } = fakeClient();
     const session = await paidSession(client, fake);
-    const error = (await client.cancelPayment(session.id, "VOID_SESSION").catch((e: unknown) => e)) as PivotApiError;
-    expect(error).toBeInstanceOf(PivotApiError);
-    expect(error.status).toBe(422);
+    const error = (await client.cancelPayment(session.id, "VOID_SESSION").catch((e: unknown) => e)) as PivotStateError;
+    expect(error).toBeInstanceOf(PivotStateError);
+    expect(error.mayHaveSucceeded).toBe(false);
+    expect((error.session as { status: string }).status).toBe("PAID");
+    expect((error.cause as PivotApiError).status).toBe(422);
+  });
+
+  it("a lost cancel response on a session the customer paid meanwhile is reported definitively", async () => {
+    const { client, fake } = fakeClient({ overrides: { retry: { maxRetries: 0 } } });
+    const { session } = await client.createPayment(paymentInput());
+    fake.pay(session.id);
+    fake.inject({ method: "POST", path: /\/cancel$/, fault: { kind: "network-before" } });
+    const error = (await client.cancelPayment(session.id, "VOID_SESSION").catch((e: unknown) => e)) as PivotStateError;
+    expect(error).toBeInstanceOf(PivotStateError);
+    expect(error.mayHaveSucceeded).toBe(false);
+  });
+
+  it("a lost cancel response while the session is still open stays ambiguous (the cancel may still land)", async () => {
+    const { client, fake } = fakeClient({ overrides: { retry: { maxRetries: 0 }, timeoutMs: 20 } });
+    const { session } = await client.createPayment(paymentInput());
+    fake.inject({ method: "POST", path: /\/cancel$/, fault: { kind: "hang" } });
+    const error = (await client.cancelPayment(session.id, "VOID_SESSION").catch((e: unknown) => e)) as PivotError;
+    expect(error.mayHaveSucceeded).toBe(true);
+    expect(error).not.toBeInstanceOf(PivotStateError);
   });
 
   it("ambiguous when the cancel and the lookup both fail", async () => {
@@ -386,15 +409,18 @@ describe("confirmPayment and capturePayment", () => {
     await expect(client.confirmPayment(session.id, { paymentMethod: { type: "EWALLET" }, paymentMethodOptions: {} })).rejects.toBeInstanceOf(PivotApiError);
   });
 
-  it("captures with a derived key per amount", async () => {
+  it("derives the key of a full capture, and needs one per partial capture", async () => {
     const { client, fake } = fakeClient();
     const { session } = await client.createPayment(paymentInput());
     const full = await client.capturePayment(session.id, { releaseRemainingAmount: true });
     expect(full).toMatchObject({ status: "PENDING", amount: { value: 49000, currency: "IDR" } });
-    const partial = await client.capturePayment(session.id, { releaseRemainingAmount: false, amount: 1000 });
-    expect(partial.amount).toEqual({ value: 1000, currency: "IDR" });
+    await expect(client.capturePayment(session.id, { releaseRemainingAmount: false, amount: 1000 })).rejects.toThrow(/idempotencyKey: is required for a partial capture/);
+    // Two partial captures of the same amount are two captures.
+    const first = await client.capturePayment(session.id, { releaseRemainingAmount: false, amount: 1000, idempotencyKey: "capture1aaaaaaaaaaaa" });
+    const second = await client.capturePayment(session.id, { releaseRemainingAmount: false, amount: 1000, idempotencyKey: "capture2aaaaaaaaaaaa" });
+    expect(first.id).not.toBe(second.id);
     const keys = fake.requests.filter((r) => r.path.endsWith("/capture")).map((r) => r.headers["x-request-id"]);
-    expect(keys).toEqual([deriveIdempotencyKey("payments.capture", `${session.id}:full`), deriveIdempotencyKey("payments.capture", `${session.id}:1000`)]);
+    expect(keys).toEqual([deriveIdempotencyKey("payments.capture", `${session.id}:full`), "capture1aaaaaaaaaaaa", "capture2aaaaaaaaaaaa"]);
   });
 });
 
@@ -510,7 +536,7 @@ describe("refunds", () => {
     await client.createRefund({ clientReferenceId: ref, paymentSessionId: s1.id, amount: 1000, reason: "OTHERS" });
     const other = { idempotencyKey: "freshkey000000000000" };
     await expect(client.createRefund({ clientReferenceId: ref, paymentSessionId: s1.id, amount: 2000, reason: "OTHERS", ...other })).rejects.toThrow("is not for IDR 2000");
-    await expect(client.createRefund({ clientReferenceId: ref, paymentSessionId: s1.id, reason: "OTHERS", ...other })).rejects.toThrow("partial refund");
+    await expect(client.createRefund({ clientReferenceId: ref, paymentSessionId: s1.id, reason: "OTHERS", ...other })).rejects.toThrow("not a full refund");
     await expect(client.createRefund({ clientReferenceId: ref, paymentSessionId: s2.id, amount: 1000, reason: "OTHERS", ...other })).rejects.toThrow(PivotConflictError);
     await expect(client.createRefund({ clientReferenceId: ref, chargeId: "not-the-charge", amount: 1000, reason: "OTHERS", ...other })).rejects.toThrow(PivotConflictError);
     expect(fake.refunds.size).toBe(1);

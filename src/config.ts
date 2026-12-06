@@ -68,10 +68,31 @@ export interface ResolvedConfig {
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
-function requireString(value: unknown, name: string): string {
+/**
+ * Credentials travel in HTTP headers, which carry visible ASCII only. Anything
+ * else would fail inside fetch, and fetch's error message quotes the value,
+ * which would put a secret into logs. The value itself is never echoed here.
+ */
+function requireCredential(value: unknown, name: string): string {
   if (typeof value !== "string" || value.trim() === "") throw new PivotConfigError(`${name} is required`);
   if (value !== value.trim()) throw new PivotConfigError(`${name} must not have leading or trailing whitespace`);
+  if (!/^[\x21-\x7E]+$/.test(value)) throw new PivotConfigError(`${name} must contain only visible ASCII characters (no spaces or control characters)`);
   return value;
+}
+
+/**
+ * Calls the logger without ever letting it break a payment call: a logger that
+ * throws, or that returns a promise which rejects, is ignored.
+ */
+export function safeLog(logger: PivotLogger | undefined, level: LogLevel, message: string, fields: Record<string, unknown>): void {
+  try {
+    const result: unknown = logger?.log(level, message, fields);
+    if (typeof result === "object" && result !== null && typeof (result as { then?: unknown }).then === "function") {
+      (result as PromiseLike<unknown>).then(undefined, () => undefined);
+    }
+  } catch {
+    // A broken logger must never break a payment call.
+  }
 }
 
 function intInRange(value: unknown, name: string, min: number, max: number, fallback: number): number {
@@ -89,8 +110,11 @@ function resolveBaseUrl(environment: PivotEnvironment, override: unknown): strin
   try {
     url = new URL(override);
   } catch (cause) {
-    throw new PivotConfigError(`baseUrl is not a valid URL: ${override}`, { cause });
+    throw new PivotConfigError("baseUrl is not a valid URL", { cause });
   }
+  // "api.pivot-payment.com." is the same host as "api.pivot-payment.com"; refuse
+  // the spelling so the sandbox/production guard below cannot be sidestepped.
+  if (url.hostname.endsWith(".")) throw new PivotConfigError("baseUrl host must not end with a dot");
   const local = LOCAL_HOSTS.has(url.hostname);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
     throw new PivotConfigError("baseUrl must use https (http is allowed only for localhost)");
@@ -141,9 +165,9 @@ export function resolveConfig(options: PivotClientOptions): ResolvedConfig {
   if (environment !== "sandbox" && environment !== "production") {
     throw new PivotConfigError('environment must be "sandbox" or "production"');
   }
-  const merchantId = requireString(options.merchantId, "merchantId");
-  const merchantSecret = requireString(options.merchantSecret, "merchantSecret");
-  const callbackApiKey = options.callbackApiKey === undefined ? undefined : requireString(options.callbackApiKey, "callbackApiKey");
+  const merchantId = requireCredential(options.merchantId, "merchantId");
+  const merchantSecret = requireCredential(options.merchantSecret, "merchantSecret");
+  const callbackApiKey = options.callbackApiKey === undefined ? undefined : requireCredential(options.callbackApiKey, "callbackApiKey");
   const retry = options.retry === undefined ? {} : options.retry;
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- runtime guard for untyped (JavaScript) callers
   if (typeof retry !== "object" || retry === null) throw new PivotConfigError("retry must be an object");

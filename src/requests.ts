@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { PivotValidationError } from "./errors.js";
 import { assertIdempotencyKey } from "./idempotency.js";
-import { formatMinorUnits, isCurrencyCode, requirePositiveAmount } from "./money.js";
+import { formatMinorUnits, isCurrencyCode, requirePositiveAmount, toMinorUnits } from "./money.js";
 
 /**
  * Input types and validation. Everything is checked before anything is sent:
@@ -184,8 +184,62 @@ const metadata = z.record(z.string().min(1).max(100), z.union([z.string().max(10
 const looseRecord = z.record(z.string(), z.unknown());
 const email = z.email();
 
-/** Card fields that carry raw card data. Sending them requires PCI DSS SAQ-D, so they are refused. */
-const RAW_CARD_FIELDS = ["number", "cvc", "expMonth", "expYear", "networkTokenNumber", "networkTokenCryptogram"];
+/**
+ * Raw card data must never pass through your server: it puts you in PCI DSS
+ * SAQ-D scope. Keys are compared ignoring case and separators ("Number",
+ * "card_number" and "cardNumber" all match), at any depth, because the API may
+ * read keys case-insensitively.
+ */
+const RAW_CARD_KEYS = new Set([
+  "number", "cardnumber", "pan", "primaryaccountnumber", "accountnumber",
+  "cvc", "cvv", "cvc2", "cvv2", "cvn", "csc", "securitycode", "cardsecuritycode", "cardverificationvalue",
+  "expmonth", "expyear", "expirymonth", "expiryyear", "expirationmonth", "expirationyear", "expiry", "expirydate", "expirationdate", "exp", "expdate",
+  "networktokennumber", "networktokencryptogram", "cryptogram", "track1", "track2", "trackdata",
+]);
+const MAX_SCAN_DEPTH = 32;
+
+function normaliseKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/** True for a 13-19 digit string (spaces or dashes allowed) that passes the Luhn check, i.e. looks like a card number. */
+export function looksLikeCardNumber(value: unknown): boolean {
+  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.replace(/[\s-]/g, "") : "";
+  if (!/^\d{13,19}$/.test(text)) return false;
+  let sum = 0;
+  for (let i = 0; i < text.length; i++) {
+    let digit = Number(text[text.length - 1 - i]);
+    if (i % 2 === 1) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+  }
+  return sum % 10 === 0;
+}
+
+/** Paths under `value` that carry raw card data. `checkValues` also flags card-number-like values. */
+function rawCardPaths(value: unknown, path: (string | number)[], checkValues: boolean, depth = 0): (string | number)[][] {
+  if (depth > MAX_SCAN_DEPTH) return [path];
+  if (checkValues && looksLikeCardNumber(value)) return [path];
+  if (Array.isArray(value)) return value.flatMap((item, i) => rawCardPaths(item, [...path, i], checkValues, depth + 1));
+  if (typeof value !== "object" || value === null) return [];
+  return Object.entries(value).flatMap(([key, item]) =>
+    RAW_CARD_KEYS.has(normaliseKey(key)) ? [[...path, key]] : rawCardPaths(item, [...path, key], checkValues, depth + 1),
+  );
+}
+
+function refuseRawCardData(ctx: z.RefinementCtx, paymentMethod: { card?: Record<string, unknown> | undefined } | undefined, options: Record<string, unknown> | undefined): void {
+  const paths = [
+    ...rawCardPaths(paymentMethod?.card, ["paymentMethod", "card"], true),
+    // Card options are scanned fully; other options only by key name at their top level.
+    ...rawCardPaths(options?.card, ["paymentMethodOptions", "card"], true),
+    ...Object.keys(options ?? {})
+      .filter((key) => key !== "card" && RAW_CARD_KEYS.has(normaliseKey(key)))
+      .map((key) => ["paymentMethodOptions", key]),
+  ];
+  for (const path of paths) ctx.addIssue({ code: "custom", path, message: "raw card data is not accepted; use encryptedCard or token" });
+}
 
 const paymentMethod = z
   .object({
@@ -200,11 +254,6 @@ const paymentMethod = z
       const expected = { card: "CARD", virtualAccount: "VIRTUAL_ACCOUNT", ewallet: "EWALLET" }[key];
       if (pm[key] !== undefined && pm.type !== expected) {
         ctx.addIssue({ code: "custom", path: [key], message: `only allowed when type is ${expected}` });
-      }
-    }
-    for (const field of RAW_CARD_FIELDS) {
-      if (pm.card && field in pm.card) {
-        ctx.addIssue({ code: "custom", path: ["card", field], message: "raw card data is not accepted; use encryptedCard or token" });
       }
     }
   });
@@ -266,8 +315,9 @@ export function formatPivotDate(date: Date): string {
 const PIVOT_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 function parseDateInput(value: Date | string): Date | null {
-  // zod's z.date() has already refused an Invalid Date.
-  if (value instanceof Date) return value;
+  // zod's z.date() has already refused an Invalid Date. Years outside 0000-9999
+  // cannot be written as YYYY-MM-DD.
+  if (value instanceof Date) return /^\d{4}-/.test(value.toISOString()) ? value : null;
   if (!PIVOT_DATE_RE.test(value)) return null;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return null;
@@ -294,7 +344,7 @@ function createPaymentSchema(now: number) {
         .object({
           productDetails: z.array(product).min(1).max(100),
           billingInfo: looseRecord.optional(),
-          shippingInfo: looseRecord.optional(),
+          shippingInfo: z.looseObject({ shippingFee: z.object({ value: amountValue, currency }).strict().optional() }).optional(),
         })
         .strict(),
       autoConfirm: z.boolean().optional(),
@@ -323,8 +373,21 @@ function createPaymentSchema(now: number) {
       if (v.expiryAt !== undefined) {
         const date = parseDateInput(v.expiryAt);
         if (!date) ctx.addIssue({ code: "custom", path: ["expiryAt"], message: "must be a valid date (YYYY-MM-DDTHH:MM:SSZ)" });
-        else if (date.getTime() <= now) ctx.addIssue({ code: "custom", path: ["expiryAt"], message: "must be in the future" });
+        // Pivot receives whole seconds: check the value that is actually sent.
+        else if (Math.floor(date.getTime() / 1000) * 1000 <= now) ctx.addIssue({ code: "custom", path: ["expiryAt"], message: "must be in the future (whole seconds)" });
       }
+      const fee = v.orderInformation.shippingInfo?.shippingFee;
+      if (fee) {
+        if (fee.currency !== cur) ctx.addIssue({ code: "custom", path: ["orderInformation", "shippingInfo", "shippingFee", "currency"], message: `must be ${cur}, the payment currency` });
+        else {
+          try {
+            toMinorUnits(fee.value, cur);
+          } catch (error) {
+            ctx.addIssue({ code: "custom", path: ["orderInformation", "shippingInfo", "shippingFee", "value"], message: (error as PivotValidationError).issues.map((i) => i.message).join("; ") });
+          }
+        }
+      }
+      refuseRawCardData(ctx, v.paymentMethod, v.paymentMethodOptions);
     });
 }
 
@@ -349,13 +412,18 @@ export function buildCreatePaymentRequest(input: CreatePaymentInput, now: number
     ...p,
     price: { value: majorNumber(requirePositiveAmount(p.price, cur), cur), currency: cur },
   }));
+  const shippingInfo = v.orderInformation.shippingInfo;
+  const orderInformation: Record<string, unknown> = { ...v.orderInformation, productDetails };
+  if (shippingInfo?.shippingFee) {
+    orderInformation.shippingInfo = { ...shippingInfo, shippingFee: { value: majorNumber(toMinorUnits(shippingInfo.shippingFee.value, cur), cur), currency: cur } };
+  }
   const body: Record<string, unknown> = {
     clientReferenceId: v.clientReferenceId,
     amount: { value: majorNumber(amountMinor, cur), currency: cur },
     paymentType: "SINGLE",
     mode: v.mode ?? "REDIRECT",
     redirectUrl: v.redirectUrl,
-    orderInformation: { ...v.orderInformation, productDetails },
+    orderInformation,
   };
   const optional = {
     paymentMethod: v.paymentMethod,
@@ -451,6 +519,11 @@ const captureSchema = z
   .object({ releaseRemainingAmount: z.boolean(), amount: amountValue.optional(), currency: currency.optional(), idempotencyKey })
   .strict()
   .superRefine((v, ctx) => {
+    // Two partial captures of the same amount are different captures, so a key
+    // derived from the request would merge them into one. The caller names each.
+    if (v.amount !== undefined && v.idempotencyKey === undefined) {
+      ctx.addIssue({ code: "custom", path: ["idempotencyKey"], message: "is required for a partial capture: use one key per capture, and the same key to retry it" });
+    }
     if (v.amount !== undefined) amountIssue(ctx, v.amount, v.currency ?? "IDR", ["amount"]);
     else if (v.currency !== undefined) ctx.addIssue({ code: "custom", path: ["currency"], message: "only allowed with amount" });
   });
@@ -464,7 +537,12 @@ export function buildCaptureRequest(input: CaptureInput): BuiltRequest {
   return { body, idempotencyKey: v.idempotencyKey, currency: cur, amountMinor };
 }
 
-const confirmSchema = z.object({ paymentMethod, paymentMethodOptions: looseRecord, idempotencyKey }).strict();
+const confirmSchema = z
+  .object({ paymentMethod, paymentMethodOptions: looseRecord, idempotencyKey })
+  .strict()
+  .superRefine((v, ctx) => {
+    refuseRawCardData(ctx, v.paymentMethod, v.paymentMethodOptions);
+  });
 
 export function buildConfirmRequest(input: ConfirmPaymentInput): BuiltRequest {
   const v = validate(confirmSchema, input);

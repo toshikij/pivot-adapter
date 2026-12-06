@@ -34,6 +34,7 @@ export {
   PivotError,
   PivotNetworkError,
   PivotResponseError,
+  PivotStateError,
   PivotTimeoutError,
   PivotValidationError,
 } from "./errors.js";

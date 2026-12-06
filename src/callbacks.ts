@@ -47,6 +47,8 @@ export function readHeaderValues(headers: HeadersLike, name: string): string[] {
   return values;
 }
 
+const VISIBLE_ASCII = /^[\x21-\x7E]+$/;
+
 function digest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
 }
@@ -56,15 +58,17 @@ function digest(value: string): Buffer {
  * Throws PivotCallbackError (answer 401) if it is missing or wrong.
  */
 export function verifyCallbackApiKey(headers: HeadersLike, callbackApiKey: string): void {
-  if (typeof callbackApiKey !== "string" || callbackApiKey === "") {
-    throw new TypeError("callbackApiKey must be a non-empty string");
+  if (typeof callbackApiKey !== "string" || !VISIBLE_ASCII.test(callbackApiKey)) {
+    throw new TypeError("callbackApiKey must be a non-empty string of visible ASCII characters");
   }
   const values = readHeaderValues(headers, "x-api-key").filter((v) => v !== "");
   const received = values[0];
   if (received === undefined) throw new PivotCallbackError("missing_api_key", "Callback has no X-API-Key header");
   if (new Set(values).size > 1) throw new PivotCallbackError("invalid_api_key", "Callback has conflicting X-API-Key headers");
   // Hash both sides so the comparison is constant time regardless of length.
-  if (!timingSafeEqual(digest(received), digest(callbackApiKey))) {
+  // A header with other characters cannot match, and UTF-8 encoding would map
+  // distinct unpaired surrogates to the same bytes, so it is refused outright.
+  if (!VISIBLE_ASCII.test(received) || !timingSafeEqual(digest(received), digest(callbackApiKey))) {
     throw new PivotCallbackError("invalid_api_key", "Callback X-API-Key does not match");
   }
 }
@@ -73,7 +77,8 @@ function bodyToText(body: CallbackInput["body"]): string {
   let bytes: Uint8Array;
   if (typeof body === "string") {
     if (Buffer.byteLength(body, "utf8") > MAX_CALLBACK_BYTES) throw new PivotCallbackError("body_too_large", "Callback body is too large");
-    return body;
+    // Same as the byte path, where TextDecoder drops a leading BOM.
+    return body.startsWith("\uFEFF") ? body.slice(1) : body;
   }
   if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
   else if (body instanceof Uint8Array) bytes = body;
@@ -97,7 +102,9 @@ export function parseCallbackBody(body: CallbackInput["body"]): VerifiedCallback
   }
   const envelope = CallbackEnvelopeSchema.safeParse(json);
   if (!envelope.success) throw new PivotCallbackError("invalid_payload", "Callback must be an object with event and data");
-  const event = EVENT_ALIASES[envelope.data.event] ?? envelope.data.event;
+  const raw = envelope.data.event;
+  // Own properties only: "constructor" or "__proto__" must stay plain strings.
+  const event = Object.hasOwn(EVENT_ALIASES, raw) ? (EVENT_ALIASES[raw] as string) : raw;
   const data = envelope.data.data;
   try {
     if ((PAYMENT_CALLBACK_EVENTS as readonly string[]).includes(event)) {

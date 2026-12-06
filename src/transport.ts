@@ -1,4 +1,4 @@
-import type { ResolvedConfig } from "./config.js";
+import { safeLog, type ResolvedConfig } from "./config.js";
 import {
   PivotAbortError,
   PivotApiError,
@@ -71,13 +71,42 @@ function optionalString(value: unknown): string | undefined {
 
 function errorCode(error: unknown): string | undefined {
   let current: unknown = error;
-  for (let depth = 0; depth < 5; depth++) {
-    if (typeof current !== "object" || current === null) return undefined;
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string") return code;
-    current = (current as { cause?: unknown }).cause;
+  try {
+    for (let depth = 0; depth < 5; depth++) {
+      if (typeof current !== "object" || current === null) return undefined;
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === "string") return code;
+      current = (current as { cause?: unknown }).cause;
+    }
+  } catch {
+    // A hostile value (a throwing getter): unknown, so treated as "may have been sent".
   }
   return undefined;
+}
+
+/** Resolves like `promise`, but rejects with `ABORTED` as soon as `signal` aborts. */
+const ABORTED = Symbol("aborted");
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- internal marker, never escapes send()
+      reject(ABORTED);
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- passed through unchanged
+        reject(error);
+      },
+    );
+  });
 }
 
 function parseDetails(value: unknown): PivotErrorDetail[] {
@@ -120,11 +149,7 @@ export class Transport {
   }
 
   private log(level: "debug" | "info" | "warn" | "error", message: string, fields: Record<string, unknown>): void {
-    try {
-      this.config.logger?.log(level, message, fields);
-    } catch {
-      // A broken logger must never break a payment call.
-    }
+    safeLog(this.config.logger, level, message, fields);
   }
 
   backoffMs(attempt: number, retryAfterMs: number | undefined): number {
@@ -142,8 +167,15 @@ export class Transport {
    * instead of doing the work twice.
    */
   async send(request: TransportRequest): Promise<TransportResponse> {
-    const url = this.buildUrl(request.path, request.query);
-    const bodyText = request.body === undefined ? undefined : JSON.stringify(request.body);
+    let url: string;
+    let bodyText: string | undefined;
+    try {
+      url = this.buildUrl(request.path, request.query);
+      bodyText = request.body === undefined ? undefined : JSON.stringify(request.body);
+    } catch (cause) {
+      // Nothing was sent.
+      throw new PivotError(`${request.operation}: the request could not be built`, { cause });
+    }
     const sideEffects = request.method !== "GET";
     let mayHaveSucceeded = false;
     let refreshedAuth = false;
@@ -156,9 +188,18 @@ export class Transport {
       if (request.auth === "token") {
         if (!this.tokenProvider) throw new PivotAuthError("No token provider configured", { mayHaveSucceeded });
         try {
-          token = await this.tokenProvider.getToken();
+          // The token may be shared with other calls, so it is not cancelled; this
+          // call just stops waiting for it.
+          token = await untilAborted(this.tokenProvider.getToken(), request.signal);
         } catch (cause) {
+          if (cause === ABORTED) {
+            throw new PivotAbortError(`${request.operation} aborted`, { cause: request.signal?.reason, mayHaveSucceeded });
+          }
           throw new PivotAuthError("Could not obtain a Pivot access token", { cause, mayHaveSucceeded });
+        }
+        // The caller may have aborted while the token arrived: do not send.
+        if (request.signal?.aborted) {
+          throw new PivotAbortError(`${request.operation} aborted`, { cause: request.signal.reason, mayHaveSucceeded });
         }
       }
       const headers: Record<string, string> = { Accept: "application/json" };
