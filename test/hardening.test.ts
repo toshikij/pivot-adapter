@@ -9,6 +9,7 @@ import { PivotClient } from "../src/client.js";
 import { PivotAbortError, PivotAuthError, PivotConflictError, PivotError, PivotResponseError, PivotStateError, PivotValidationError } from "../src/errors.js";
 import { runReconciliation, STOP_GRACE_MS, type PlanLike } from "../src/reconcile.js";
 import { buildConfirmRequest, buildCreatePaymentRequest, looksLikeCardNumber } from "../src/requests.js";
+import { randomIdempotencyKey } from "../src/idempotency.js";
 import { FakePivot } from "../src/testing/fake-pivot.js";
 import { fakeClient, ok, paymentInput, scriptedTransport, uniqueRef } from "./helpers.js";
 
@@ -441,3 +442,111 @@ describe("runReconciliation late finishes", () => {
     expect(report).toMatchObject({ stopped: "aborted", sourceError: undefined, failed: [] });
   });
 });
+
+// ------------------------------------------------- refund references (v0.1.2)
+
+describe("createRefund never relies on Pivot rejecting a repeated reference", () => {
+  async function setup() {
+    const fake = new FakePivot({ uniqueRefundReferences: false });
+    const { client } = fakeClient({ fake, overrides: { retry: { maxRetries: 0 } } });
+    const { session } = await client.createPayment(paymentInput());
+    fake.pay(session.id);
+    const input = { clientReferenceId: uniqueRef("refund"), paymentSessionId: session.id, reason: "REQUESTED_BY_CUSTOMER" as const };
+    return { fake, client, session, input };
+  }
+
+  it("the fake really accepts a repeated reference when told to", async () => {
+    const { fake, input } = await setup();
+    const direct = async (key: string) =>
+      fake.fetch("https://fake.pivot.test/v1/refunds", {
+        method: "POST",
+        headers: { authorization: `Bearer ${await tokenOf(fake)}`, "content-type": "application/json", "x-request-id": key },
+        body: JSON.stringify({ clientReferenceId: input.clientReferenceId, paymentSessionId: input.paymentSessionId, reason: input.reason, isFullAmount: true }),
+      });
+    expect((await direct(randomIdempotencyKey())).status).toBe(200);
+    expect((await direct(randomIdempotencyKey())).status).toBe(200);
+    expect(fake.refunds.size).toBe(2);
+  });
+
+  it("by default the fake rejects a repeated reference with 409", async () => {
+    const fake = new FakePivot();
+    const { client } = fakeClient({ fake });
+    const { session } = await client.createPayment(paymentInput());
+    fake.pay(session.id);
+    const token = await tokenOf(fake);
+    const post = () =>
+      fake.fetch("https://fake.pivot.test/v1/refunds", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-request-id": randomIdempotencyKey() },
+        body: JSON.stringify({ clientReferenceId: "dupref", paymentSessionId: session.id, reason: "OTHERS", isFullAmount: true }),
+      });
+    expect((await post()).status).toBe(200);
+    expect((await post()).status).toBe(409);
+    expect(fake.refunds.size).toBe(1);
+  });
+
+  it("a second call with a fresh key (as after 24 h) returns the first refund", async () => {
+    const { fake, client, input } = await setup();
+    const first = await client.createRefund({ ...input, idempotencyKey: randomIdempotencyKey() });
+    const second = await client.createRefund({ ...input, idempotencyKey: randomIdempotencyKey() });
+    expect(first.recovered).toBe(false);
+    expect(second).toEqual({ refund: expect.objectContaining({ id: first.refund.id }), recovered: true });
+    expect(fake.refunds.size).toBe(1);
+  });
+
+  it("a lost response retried with a fresh key returns the refund that was made", async () => {
+    const { fake, client, input } = await setup();
+    fake.inject({ method: "POST", path: "/v1/refunds", fault: { kind: "network-after" } });
+    fake.inject({ method: "GET", path: "/v1/refunds", fault: { kind: "network-before" }, times: 2 });
+    // Lookup before: fine. Create: lost. Lookup after: fails -> ambiguous.
+    await client.createRefund(input).catch(() => undefined);
+    const again = await client.createRefund({ ...input, idempotencyKey: randomIdempotencyKey() }).catch((e: unknown) => e);
+    // The pre-lookup may also fail; it then sends nothing.
+    if (again instanceof Error) expect(again).toMatchObject({ mayHaveSucceeded: false });
+    const third = await client.createRefund({ ...input, idempotencyKey: randomIdempotencyKey() });
+    expect(third.recovered).toBe(true);
+    expect(fake.refunds.size).toBe(1);
+  });
+
+  it("an existing failed refund is returned, not replaced: a new attempt needs a new reference", async () => {
+    const { fake, client, input } = await setup();
+    const { refund } = await client.createRefund(input);
+    fake.setRefundStatus(refund.id, "FAILED");
+    const again = await client.createRefund({ ...input, idempotencyKey: randomIdempotencyKey() });
+    expect(again).toMatchObject({ recovered: true, refund: { id: refund.id, status: "FAILED" } });
+    expect(fake.refunds.size).toBe(1);
+    const retry = await client.createRefund({ ...input, clientReferenceId: uniqueRef("refund") });
+    expect(retry.recovered).toBe(false);
+    expect(fake.refunds.size).toBe(2);
+  });
+
+  it("an existing refund that does not match the request is a conflict, not a second refund", async () => {
+    const { fake, client, input } = await setup();
+    await client.createRefund({ ...input, amount: 1000 });
+    await expect(client.createRefund({ ...input, amount: 2000, idempotencyKey: randomIdempotencyKey() })).rejects.toBeInstanceOf(PivotConflictError);
+    expect(fake.refunds.size).toBe(1);
+  });
+
+  it("looks up before creating and logs the reuse", async () => {
+    const fake = new FakePivot();
+    const entries: string[] = [];
+    const { client } = fakeClient({ fake, overrides: { logger: { log: (_level, message) => entries.push(message) } } });
+    const { session } = await client.createPayment(paymentInput());
+    fake.pay(session.id);
+    const input = { clientReferenceId: uniqueRef("refund"), paymentSessionId: session.id, reason: "OTHERS" as const };
+    const start = fake.requests.length;
+    await client.createRefund(input);
+    expect(fake.requests.slice(start).map((r) => `${r.method} ${r.path}`)).toEqual(["GET /v1/refunds", "POST /v1/refunds"]);
+    await client.createRefund(input);
+    expect(entries).toContain("pivot refund already exists for this reference; not creating another");
+  });
+});
+
+async function tokenOf(fake: FakePivot): Promise<string> {
+  const res = await fake.fetch("https://fake.pivot.test/v1/access-token", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-merchant-id": fake.clientOptions().merchantId, "x-merchant-secret": fake.clientOptions().merchantSecret },
+    body: JSON.stringify({ grantType: "client_credentials" }),
+  });
+  return ((await res.json()) as { data: { accessToken: string } }).data.accessToken;
+}

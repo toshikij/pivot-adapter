@@ -556,9 +556,14 @@ export class PivotClient {
   }
 
   /**
-   * Requests a refund. Safe to call again with the same clientReferenceId: a
-   * lost response or a duplicate is resolved by looking the refund up, so the
-   * customer is never refunded twice for one reference.
+   * Requests a refund. Safe to call again with the same clientReferenceId:
+   * the refund is looked up by reference BEFORE anything is created, and again
+   * after an ambiguous failure, so one reference never becomes two refunds,
+   * whether or not Pivot itself rejects a repeated reference (its docs do not
+   * say). An existing refund is returned whatever its status: a reference
+   * names one refund attempt, so retry a failed refund under a new reference.
+   * Calls for the same reference must not run concurrently (serialise them,
+   * e.g. with a lock per payment).
    */
   async createRefund(input: CreateRefundInput, options: CallOptions = {}): Promise<CreateRefundResult> {
     const built = buildCreateRefundRequest(input);
@@ -581,6 +586,12 @@ export class PivotClient {
       }
       return refund;
     };
+    // Nothing is sent if the lookup fails: a GET, so mayHaveSucceeded stays false.
+    const prior = await this.findRefundByClientReferenceId(ref, options);
+    if (prior) {
+      this.log("info", "pivot refund already exists for this reference; not creating another", { clientReferenceId: ref, refundId: prior.id, status: prior.status });
+      return { refund: check(prior), recovered: true };
+    }
     try {
       const response = await this.transport.send({
         operation: "refunds.create",

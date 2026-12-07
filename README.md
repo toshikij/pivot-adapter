@@ -17,10 +17,10 @@ Contents: [Install](#install) · [Environments](#environments) · [What your app
 Install straight from GitHub. npm builds the package at install time through the `prepare` script.
 
 ```bash
-npm install git+ssh://git@github.com/toshikij/pivot-adapter.git#v0.1.1
+npm install git+ssh://git@github.com/toshikij/pivot-adapter.git#v0.1.2
 ```
 
-Pin a tag or commit (`#v0.1.1`, `#<sha>`) so that a later push cannot change your payment code under you.
+Pin a tag or commit (`#v0.1.2`, `#<sha>`) so that a later push cannot change your payment code under you.
 
 Requirements:
 
@@ -132,7 +132,7 @@ Everything is validated **before** anything is sent, and a call that fails valid
 - **The first response was lost.** The client looks the session up by `clientReferenceId` and returns it with `recovered: true`.
 - **The reference already belongs to a session with a different amount.** The client throws `PivotConflictError` and never returns someone else's session.
 
-There is never more than one session per reference.
+There is never more than one session per reference while Pivot remembers the `X-REQUEST-ID` (24 hours) or rejects a repeated reference. Pivot's docs describe `clientReferenceId` as unique but do not document the rejection, so do not reuse an order's reference for a new checkout days later: give each checkout attempt its own reference.
 
 ## Keeping your database in sync
 
@@ -338,6 +338,13 @@ const { refund } = await pivot.createRefund({
 });
 ```
 
+`createRefund` **looks the reference up before creating anything**, and again after an ambiguous failure. So one reference never becomes two refunds, at any time and with any `idempotencyKey`, whether or not Pivot rejects a repeated reference (its docs do not say it does). What that means for you:
+
+- A refund that already exists for the reference is returned with `recovered: true`, **whatever its status**. A reference names one refund attempt: to try again after a `failed` or `cancelled` refund, use a new reference.
+- An existing refund that does not match the request (another payment, charge or amount) throws `PivotConflictError` instead of refunding again.
+- If the lookup before the create fails, nothing is sent (`mayHaveSucceeded: false`).
+- Do not run two `createRefund` calls for the same reference at the same time: both could look before either creates. Serialise them, for example with a lock per payment.
+
 Refund outcomes are `pending` → `succeeded` | `failed` | `cancelled`. A refund that Pivot reports as `succeeded` is always applied, because the money has left, and is never undone automatically. A refund you had recorded as `failed` or `cancelled` that Pivot later reports as `succeeded` is applied **and** flagged with `needsAttention`.
 
 Store the refund row before calling `createRefund`, and sync it with the same compare-and-set pattern, from both the webhook and `reconcileRefunds`:
@@ -376,7 +383,7 @@ Every error extends `PivotError` and carries **`mayHaveSucceeded`**:
 - `false`: Pivot certainly did **not** perform the operation. You may fix the input and try again.
 - `true`: it might have. **Retry with the same `clientReferenceId`**, or let reconciliation find out. Never retry with a new reference.
 
-Keep the same `clientReferenceId` either way. Pivot remembers the answer to each `X-REQUEST-ID` (derived from the reference) for 24 hours, including a refusal. If you retry after a definite 4xx, for example a refund refused because the payment was not settled yet, pass a fresh `idempotencyKey` with the same reference. The reference still prevents a second refund.
+Keep the same `clientReferenceId` either way. Pivot remembers the answer to each `X-REQUEST-ID` (derived from the reference) for 24 hours, including a refusal. If you retry after a definite 4xx, for example a refund refused because the payment was not settled yet, pass a fresh `idempotencyKey` with the same reference. For refunds that is always safe, because `createRefund` looks the reference up before creating.
 
 Once any attempt of a call may have succeeded, the error the call finally throws says `true`, whatever happened on later attempts.
 
@@ -443,6 +450,8 @@ Fault kinds:
 
 Each rule takes an optional `method`, a `path` (a string or RegExp) and `times`. The fake also exposes `requests`, `sessions`, `refunds`, `revokeTokens()` and `setRefundStatus(id, status)`.
 
+By default the fake rejects a second refund with an existing reference (409), as a careful API would. Pivot's docs do not promise that, so test your refund code with `new FakePivot({ uniqueRefundReferences: false })` as well: it must still never refund twice.
+
 **Against the real sandbox**, `simulatePayment` completes a payment without a real customer. See Pivot's [payment simulation](https://pivot-payment.gitbook.io/pivot-docs/api-references/api-lists/payments/payment-simulation#cards) page for the card numbers and the values that trigger each outcome.
 
 ```ts
@@ -467,7 +476,7 @@ await pivot.simulatePayment({ paymentSessionId: session.id, chargeStatus: "SUCCE
 | `capturePayment(id, { releaseRemainingAmount, amount?, idempotencyKey? })` | `Capture`. `idempotencyKey` is required with `amount`. |
 | `findChargesByClientReferenceId(ref)` | `Charge[]` |
 | `simulatePayment({ paymentSessionId, chargeStatus, amount? })` | `boolean` (sandbox only) |
-| `createRefund(input)` | `{ refund, recovered }` |
+| `createRefund(input)` | `{ refund, recovered }`. `recovered` is true when a refund already existed for the reference and was returned instead of creating one. |
 | `getRefund(id)`, `findRefundByClientReferenceId(ref)`, `listRefunds()` | `Refund`, `Refund \| null`, page |
 | `syncRefund({ refundId?, clientReferenceId, current })` | `{ refund, plan }` |
 | `reconcileRefunds({ refunds, apply, onAttention?, onNotFound?, concurrency?, timeBudgetMs?, signal? })` | `ReconcileReport` |

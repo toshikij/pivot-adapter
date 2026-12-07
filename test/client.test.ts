@@ -511,13 +511,36 @@ describe("refunds", () => {
   });
 
   it("ambiguous when the refund and its lookup both fail", async () => {
-    const { client, fake } = fakeClient({ overrides: { retry: { maxRetries: 0 } } });
+    const fake = new FakePivot();
+    let refundLookups = 0;
+    const client = new PivotClient({
+      ...fake.clientOptions(),
+      retry: { maxRetries: 0 },
+      sleep: async () => undefined,
+      // The lookup before the create succeeds; the one after the lost response fails.
+      fetch: async (url, init) => {
+        if ((init.method ?? "GET") === "GET" && new URL(url).pathname === "/v1/refunds" && ++refundLookups === 2) throw new TypeError("fetch failed");
+        return fake.fetch(url, init);
+      },
+    });
     const session = await paidSession(client, fake);
     fake.inject({ method: "POST", path: "/v1/refunds", fault: { kind: "network-after" } });
-    fake.inject({ method: "GET", path: "/v1/refunds", fault: { kind: "network-before" } });
     await expect(client.createRefund({ clientReferenceId: uniqueRef("r"), paymentSessionId: session.id, reason: "OTHERS" })).rejects.toBeInstanceOf(
       PivotAmbiguousOutcomeError,
     );
+    expect(refundLookups).toBe(2);
+    expect(fake.refunds.size).toBe(1);
+  });
+
+  it("a failed lookup before the create sends nothing", async () => {
+    const { client, fake } = fakeClient({ overrides: { retry: { maxRetries: 0 } } });
+    const session = await paidSession(client, fake);
+    fake.inject({ method: "GET", path: "/v1/refunds", fault: { kind: "network-before" } });
+    const error = await client.createRefund({ clientReferenceId: uniqueRef("r"), paymentSessionId: session.id, reason: "OTHERS" }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(PivotNetworkError);
+    expect(error).toMatchObject({ mayHaveSucceeded: false });
+    expect(fake.requests.filter((r) => r.method === "POST" && r.path === "/v1/refunds")).toHaveLength(0);
+    expect(fake.refunds.size).toBe(0);
   });
 
   it("a dropped refund that never reached Pivot is rethrown", async () => {

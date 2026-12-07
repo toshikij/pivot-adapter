@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import { PivotError } from "../src/errors.js";
 import { parsePaymentSession, type PaymentSession } from "../src/schemas.js";
 import { planPaymentSync, type PaymentOutcome } from "../src/status.js";
-import type { Fault, FaultRule } from "../src/testing/fake-pivot.js";
+import { randomIdempotencyKey } from "../src/idempotency.js";
+import { FakePivot, type Fault, type FaultRule } from "../src/testing/fake-pivot.js";
 import { chargeData, fakeClient, paymentInput, sessionData, uniqueRef } from "./helpers.js";
 
 /**
@@ -40,8 +41,8 @@ const rules = (routes: [string, string | RegExp][]): fc.Arbitrary<FaultRule[]> =
     { maxLength: 6 },
   );
 
-const chaosClient = (maxRetries: number) =>
-  fakeClient({ overrides: { retry: { maxRetries, baseDelayMs: 0, maxDelayMs: 0 }, timeoutMs: 5 } });
+const chaosClient = (maxRetries: number, uniqueRefundReferences = true) =>
+  fakeClient({ fake: new FakePivot({ uniqueRefundReferences }), overrides: { retry: { maxRetries, baseDelayMs: 0, maxDelayMs: 0 }, timeoutMs: 5 } });
 
 const TOKEN: [string, string] = ["POST", "/v1/access-token"];
 
@@ -88,8 +89,12 @@ describe("chaos: createRefund", () => {
         rules([["POST", "/v1/refunds"], ["GET", "/v1/refunds"], TOKEN]),
         fc.integer({ min: 0, max: 3 }),
         fc.option(fc.integer({ min: 1, max: 49000 }), { nil: undefined }),
-        async (faults, maxRetries, partial) => {
-          const { client, fake } = chaosClient(maxRetries);
+        // Worst case for the reference: Pivot does not reject a repeated one (its docs do not
+        // say it does), and every attempt uses a fresh X-REQUEST-ID (as after 24 h).
+        fc.boolean(),
+        fc.boolean(),
+        async (faults, maxRetries, partial, uniqueRefundReferences, freshKeys) => {
+          const { client, fake } = chaosClient(maxRetries, uniqueRefundReferences);
           const { session } = await client.createPayment(paymentInput());
           fake.pay(session.id);
           for (const rule of faults) fake.inject(rule);
@@ -101,7 +106,7 @@ describe("chaos: createRefund", () => {
           for (let attempt = 0; attempt < 40 && !done; attempt++) {
             const before = refundsFor().length;
             try {
-              const { refund } = await client.createRefund(input);
+              const { refund } = await client.createRefund(freshKeys ? { ...input, idempotencyKey: randomIdempotencyKey() } : input);
               done = true;
               expect(refund.id).toBe(refundsFor()[0]?.id);
               expect(refund.amount).toEqual({ value: partial ?? 49000, currency: "IDR" });

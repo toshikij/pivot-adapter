@@ -49,6 +49,12 @@ export interface FakePivotOptions {
   /** Lifetime of issued tokens in seconds. Default 900. */
   tokenTtlSeconds?: number;
   now?: () => number;
+  /**
+   * Whether a second refund with an existing clientReferenceId is rejected
+   * (409). Default true. Pivot's docs do not say it is, so set false to prove
+   * your code never relies on it.
+   */
+  uniqueRefundReferences?: boolean;
 }
 
 interface StoredSession extends Json {
@@ -101,6 +107,7 @@ export class FakePivot {
   private readonly faults: (FaultRule & { remaining: number })[] = [];
   private readonly tokenTtlSeconds: number;
   private readonly now: () => number;
+  private readonly uniqueRefundReferences: boolean;
   tokensIssued = 0;
 
   constructor(options: FakePivotOptions = {}) {
@@ -109,6 +116,7 @@ export class FakePivot {
     this.callbackApiKey = options.callbackApiKey ?? "fake-callback-key";
     this.tokenTtlSeconds = options.tokenTtlSeconds ?? 900;
     this.now = options.now ?? Date.now;
+    this.uniqueRefundReferences = options.uniqueRefundReferences ?? true;
   }
 
   /** Options to spread into `new PivotClient(...)`. */
@@ -398,7 +406,7 @@ export class FakePivot {
 
   private createRefund(body: Json): HttpResult {
     const ref = body.clientReferenceId as string;
-    if ([...this.refunds.values()].some((r) => r.clientReferenceId === ref)) {
+    if (this.uniqueRefundReferences && [...this.refunds.values()].some((r) => r.clientReferenceId === ref)) {
       return new HttpResult(409, errorBody("duplicate_error", "There's already existing record with the provided details", "GATEWAY_ERROR"));
     }
     const session = [...this.sessions.values()].find(

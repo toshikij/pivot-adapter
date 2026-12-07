@@ -1,6 +1,6 @@
 {
   "name": "pivot-adapter",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Project-agnostic TypeScript client for the Pivot Payment (Paper.id) API: payment sessions, refunds, callbacks, with idempotent retries and safe status sync.",
   "license": "UNLICENSED",
   "private": true,
