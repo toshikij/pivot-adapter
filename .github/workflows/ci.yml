@@ -21,7 +21,9 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run test:coverage
-      - run: npm run build
+      # Builds dist/, then runs the functional suite against the built package
+      # (including npm pack + install into an empty project).
+      - run: npm run test:functional
 
   # The library itself supports Node >= 20.10; the dev tooling needs 22.12+.
   runtime-node20:

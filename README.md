@@ -512,11 +512,15 @@ npm install
 ```
 
 ```bash
-npm run check          # typecheck + lint + tests with coverage (≥99% enforced) + build
+npm run check          # typecheck + lint + unit tests with coverage (≥99% enforced) + build + functional tests
 ```
 
 ```bash
 npm test               # unit tests only
+```
+
+```bash
+npm run test:functional  # build, then functional tests against the built package
 ```
 
 ```bash
@@ -536,6 +540,13 @@ About the tests:
 - Chaos tests drive random fault sequences against `FakePivot` and check the invariants: at most one session or refund per reference, `mayHaveSucceeded` is never `false` for something that happened, the client converges once faults stop, and the compare-and-set fulfils at most once. Set `CHAOS_RUNS` to run more cases.
 - `test/review-*.test.ts` are regression tests from an independent review: each reproduces a bug that was found and fixed.
 - Coverage below 99% on lines, statements, functions or branches fails the build. CI runs the checks on Node 22 and 24 (the test tooling needs 22.12 or later), and checks that Node 20 can build and load the package.
-- The sandbox suite talks to the real Pivot sandbox, and is skipped when the credentials are not set.
+- **Functional tests** (`test/functional/`) use the package the way an app does. They import the built `dist/` by its public names, `pivot-adapter` and `pivot-adapter/testing`. They cover:
+  - every `PivotClient` method;
+  - every exported helper, constant and error class;
+  - every `FakePivot` feature;
+  - the integration recipe from this README, run end to end in a small in-memory app (`test/functional/app.ts`). That covers checkout, webhooks (repeated, stale, forged), fulfilment exactly once, reconciliation with every webhook lost, late payments, underpayment, outages, and refunds.
+
+  A guard test reads the published type declarations and fails if any export, client method or `FakePivot` member has no functional test. Another test runs `npm pack`, installs the tarball into an empty project, and takes a payment from plain Node.
+- The sandbox suite (`test/sandbox/`) runs the same API against the **real Pivot sandbox**: the session lifecycle, simulated success and expiry, sync, refunds, callbacks (re-fetched from the real API), API-mode confirm, reconciliation and error cases. It is skipped when the credentials are not set.
 
 When you change behaviour, update this README in the same commit.

@@ -37,8 +37,9 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "test:sandbox": "vitest run --config vitest.sandbox.config.mts",
-    "check": "npm run typecheck && npm run lint && npm run test:coverage && npm run build"
+    "test:functional": "npm run build && vitest run --config vitest.functional.config.mts",
+    "test:sandbox": "npm run build && vitest run --config vitest.sandbox.config.mts",
+    "check": "npm run typecheck && npm run lint && npm run test:coverage && npm run test:functional"
   },
   "dependencies": {
     "zod": "^4.6.7"

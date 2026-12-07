@@ -21,7 +21,11 @@
     "declarationMap": true,
     "sourceMap": true,
     "outDir": "dist",
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "pivot-adapter": ["./src/index.ts"],
+      "pivot-adapter/testing": ["./src/testing/index.ts"]
+    }
   },
   "include": ["src", "test", "*.mts"]
 }

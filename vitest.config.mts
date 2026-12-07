@@ -3,7 +3,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     include: ["test/**/*.test.ts"],
-    exclude: ["test/sandbox/**"],
+    exclude: ["test/sandbox/**", "test/functional/**"],
     environment: "node",
     restoreMocks: true,
     coverage: {
